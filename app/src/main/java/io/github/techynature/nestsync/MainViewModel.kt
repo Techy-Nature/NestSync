@@ -33,6 +33,8 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     var banner by mutableStateOf<SyncOutcome?>(null)
 
     init {
+        // Android's zip streams break JGit's big-file reads; keep files in memory instead.
+        GitEngine.useInMemoryObjects()
         refreshAll()
     }
 
