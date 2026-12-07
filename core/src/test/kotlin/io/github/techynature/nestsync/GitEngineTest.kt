@@ -423,6 +423,89 @@ class GitEngineTest {
         assertTrue(msg, msg.contains("WRITE access"))
     }
 
+    // ---------- leftover locks and files that can't be added ----------
+
+    @Test
+    fun leftoverIndexLockIsClearedAndSyncGoesOn() {
+        val (_, a, b) = setup()
+        File(a, "mine.tw").writeText("kept\n")
+        val lock = File(a, ".git/index.lock")
+        lock.writeText("half-written index")
+        lock.setLastModified(System.currentTimeMillis() - GitEngine.STALE_LOCK_MS - 60_000)
+
+        val r = sync(a)
+        assertTrue(r.details.toString(), r.ok)
+        assertEquals("Synced", r.title)
+        assertFalse(lock.exists())
+        assertTrue(r.details.toString(), r.details.any { "leftover git lock" in it })
+        assertTrue(sync(b).ok)
+        assertEquals("kept\n", File(b, "mine.tw").readText())
+    }
+
+    @Test
+    fun freshIndexLockStopsWithoutTouchingAnything() {
+        val (_, a, _) = setup()
+        File(a, "mine.tw").writeText("kept\n")
+        val lock = File(a, ".git/index.lock")
+        lock.writeText("git is writing this right now")
+
+        val r = sync(a)
+        assertFalse(r.ok)
+        assertEquals("git is busy in this repo", r.title)
+        assertTrue(lock.exists())
+        assertEquals("kept\n", File(a, "mine.tw").readText())
+        Git.open(a).use { g -> assertTrue(g.status().call().untracked.contains("mine.tw")) }
+    }
+
+    @Test
+    fun lockedAddIsExplained() {
+        val (_, a, _) = setup()
+        File(a, "mine.tw").writeText("x\n")
+        File(a, ".git/index.lock").writeText("")
+        val e = Git.open(a).use { g ->
+            try {
+                g.add().addFilepattern(".").call(); null
+            } catch (ex: Exception) {
+                ex
+            }
+        }
+        assertTrue("JGit should refuse to add while the index is locked", e != null)
+        val msg = GitEngine.friendly(e!!)
+        assertTrue(msg, msg.contains("locked"))
+    }
+
+    @Test
+    fun unreadableFileIsNamedAndNothingIsCommitted() {
+        val (_, a, _) = setup()
+        val bad = File(a, "locked-away.tw").apply { writeText("secret\n") }
+        File(a, "fine.tw").writeText("fine\n")
+        // Root can read anything, so this only runs as a normal user (as on CI).
+        org.junit.Assume.assumeTrue(bad.setReadable(false, false) && !bad.canRead())
+        try {
+            val before = Git.open(a).use { it.repository.resolve("HEAD") }
+            val r = sync(a)
+            assertFalse(r.ok)
+            assertEquals("Couldn't add 1 file(s)", r.title)
+            assertTrue(r.details.toString(), r.details.any { it.startsWith("• locked-away.tw:") })
+            assertEquals(before, Git.open(a).use { it.repository.resolve("HEAD") })
+            assertEquals("fine\n", File(a, "fine.tw").readText())
+        } finally {
+            bad.setReadable(true, false)
+        }
+    }
+
+    @Test
+    fun unknownErrorsShowTheirCause() {
+        val e = org.eclipse.jgit.api.errors.JGitInternalException(
+            "Exception caught during execution of add command",
+            java.io.IOException("Short read of block."),
+        )
+        val lines = GitEngine.explain(e)
+        assertEquals("JGitInternalException: Exception caught during execution of add command", lines.first())
+        assertTrue(lines.toString(), lines.contains("Caused by: IOException: Short read of block."))
+        assertEquals("IOException: Short read of block.", GitEngine.rootCause(e))
+    }
+
     @Test
     fun sshUrlsAreConverted() {
         assertTrue(GitEngine.isSsh("git@github.com:Techy-Nature/NestSync.git"))

@@ -3,6 +3,7 @@ package io.github.techynature.nestsync
 import org.eclipse.jgit.api.Git
 import org.eclipse.jgit.api.RebaseCommand
 import org.eclipse.jgit.api.RebaseResult
+import org.eclipse.jgit.api.Status
 import org.eclipse.jgit.api.errors.TransportException
 import org.eclipse.jgit.dircache.DirCacheEntry
 import org.eclipse.jgit.lib.Constants
@@ -312,6 +313,10 @@ object GitEngine {
                 val cred = host?.let(credentials)
                 val cp: CredentialsProvider? = cred?.let { UsernamePasswordCredentialsProvider(it.username, it.token) }
 
+                // A git step that was stopped partway (app closed, Termux killed) can leave a
+                // lock file behind, and every later add or commit then fails. Clear old ones.
+                clearStaleLocks(repo, notes)?.let { return it }
+
                 // 0. Finish a pull that git left half-done.
                 when (openPull(repo)) {
                     Op.REBASE -> finishOpenRebase(git, plan, settled, notes, progress)?.let { return it }
@@ -349,8 +354,7 @@ object GitEngine {
                 }
                 if (changed > 0) {
                     progress("Committing $changed file(s)…")
-                    git.add().addFilepattern(".").call()
-                    git.add().addFilepattern(".").setUpdate(true).call() // picks up deletions
+                    addEverything(git, status)?.let { return it.copy(details = notes + it.details) }
                     val ident = identFor(repo, fallbackIdentity)
                     git.commit().setMessage(commitMessage).setAuthor(ident).setCommitter(ident).call()
                     notes += "Committed $changed changed file(s)"
@@ -445,7 +449,7 @@ object GitEngine {
                 return SyncOutcome(true, "Synced", notes)
             }
         } catch (e: Exception) {
-            return SyncOutcome(false, "Sync failed", notes + friendly(e))
+            return SyncOutcome(false, "Sync failed", notes + explain(e))
         }
     }
 
@@ -549,7 +553,7 @@ object GitEngine {
             if (repo.repositoryState.isRebasing) {
                 return SyncOutcome(
                     false, "Couldn't finish the half-done pull",
-                    notes + listOf(friendly(e), "In ${Wording.terminal}, run git rebase --abort, then sync again."),
+                    notes + explain(e) + "In ${Wording.terminal}, run git rebase --abort, then sync again.",
                 )
             }
             notes += "Restarted a pull that was left half-done"
@@ -775,8 +779,154 @@ object GitEngine {
         }
     }
 
+    // ---------- Adding files and leftover locks ----------
+
+    /** How old a git lock file must be before NestSync treats it as left over and removes it. */
+    const val STALE_LOCK_MS = 5 * 60 * 1000L
+
+    /** git's lock files in this repo: index.lock, HEAD.lock, packed-refs.lock, config.lock, and any .lock under refs. */
+    private fun lockFiles(repo: Repository): List<File> {
+        val dir = repo.directory
+        val found = mutableListOf<File>()
+        for (name in listOf("index.lock", "HEAD.lock", "ORIG_HEAD.lock", "packed-refs.lock", "config.lock")) {
+            File(dir, name).takeIf { it.isFile }?.let { found += it }
+        }
+        File(dir, "refs").takeIf { it.isDirectory }?.walkTopDown()
+            ?.filter { it.isFile && it.name.endsWith(".lock") }
+            ?.forEach { found += it }
+        return found
+    }
+
+    /**
+     * Removes lock files that a stopped git step left behind, so add and commit work again.
+     * A lock is only data git was halfway through writing; removing it never touches the
+     * person's files (it is what git itself says to do). A lock newer than [STALE_LOCK_MS]
+     * may belong to git running right now, so that one is left alone and the sync stops.
+     */
+    private fun clearStaleLocks(repo: Repository, notes: MutableList<String>): SyncOutcome? {
+        val locks = lockFiles(repo)
+        if (locks.isEmpty()) return null
+        val now = System.currentTimeMillis()
+        val names = { list: List<File> -> list.joinToString(", ") { ".git/" + it.relativeTo(repo.directory).invariantSeparatorsPath } }
+        val fresh = locks.filter { now - it.lastModified() < STALE_LOCK_MS }
+        if (fresh.isNotEmpty()) {
+            return SyncOutcome(
+                false, "git is busy in this repo",
+                notes + listOf(
+                    "Another git step has this repo locked right now (${names(fresh)}).",
+                    "If ${Wording.terminal} or another git app is working in this repo, let it finish, then sync again.",
+                    "If nothing else is running, sync again in 5 minutes and NestSync will clear the leftover lock. " +
+                        "Your files are untouched.",
+                ),
+            )
+        }
+        val removed = locks.filter { it.delete() }
+        if (removed.isNotEmpty()) {
+            notes += "Cleared a leftover git lock (${names(removed)}) from a git step that was stopped partway. " +
+                "Your files weren't touched."
+        }
+        return null
+    }
+
+    /**
+     * git add -A. When JGit can't add everything, adds the files one at a time to find the
+     * ones it trips on, and returns an outcome naming each with its reason. Nothing is
+     * committed then, and the person's files are untouched.
+     */
+    private fun addEverything(git: Git, status: Status): SyncOutcome? {
+        val first = try {
+            git.add().addFilepattern(".").call()
+            git.add().addFilepattern(".").setUpdate(true).call() // picks up deletions
+            return null
+        } catch (e: Exception) {
+            e
+        }
+        val failed = linkedMapOf<String, Throwable>()
+        for (path in (status.untracked + status.modified).sorted()) {
+            try {
+                git.add().addFilepattern(path).call()
+            } catch (e: Exception) {
+                failed[path] = e
+            }
+        }
+        for (path in status.missing.sorted()) {
+            try {
+                git.add().addFilepattern(path).setUpdate(true).call()
+            } catch (e: Exception) {
+                failed[path] = e
+            }
+        }
+        if (failed.isEmpty()) {
+            // Every file went in on its own; try the whole add once more.
+            try {
+                git.add().addFilepattern(".").call()
+                git.add().addFilepattern(".").setUpdate(true).call()
+                return null
+            } catch (e: Exception) {
+                return SyncOutcome(
+                    false, "Couldn't add your changes",
+                    explain(e) + "Nothing was committed or pushed. Your files are untouched.",
+                )
+            }
+        }
+        val shown = failed.entries.take(15)
+        return SyncOutcome(
+            false, "Couldn't add ${failed.size} file(s)",
+            listOf("NestSync couldn't add these files, so nothing was committed or pushed. Your files are untouched.") +
+                shown.map { (path, e) -> "• $path: ${rootCause(e)}" } +
+                listOfNotNull(
+                    if (failed.size > shown.size) "…and ${failed.size - shown.size} more." else null,
+                    adviceFor(failed.values.first()),
+                    "First problem: " + rootCause(first),
+                ),
+        )
+    }
+
+    /** The deepest exception in [e]'s cause chain, as "Type: message". */
+    fun rootCause(e: Throwable): String {
+        val root = generateSequence(e) { it.cause }.last()
+        return root.javaClass.simpleName + (root.message?.let { ": $it" } ?: "")
+    }
+
+    /** What to do about one file that couldn't be added, when the reason is a known one. */
+    private fun adviceFor(e: Throwable): String? {
+        val lower = generateSequence(e) { it.cause }.mapNotNull { it.message }.joinToString(" | ").lowercase(Locale.ROOT)
+        return when {
+            "permission denied" in lower || "eacces" in lower ->
+                "The system won't let NestSync read these files. Check NestSync has 'All files access', " +
+                    "or move the files out of the repo folder if they aren't meant to be synced."
+            "no space left" in lower || "enospc" in lower ->
+                "Your ${Wording.device} is out of storage space. Free some up, then sync again."
+            else -> null
+        }
+    }
+
+    /**
+     * Lines explaining an error for the details list: a plain-words explanation when the
+     * error is a known one, otherwise the error and every cause under it, so the real
+     * reason shows (JGit wraps it, for example "Exception caught during execution of add command").
+     */
+    fun explain(e: Throwable): List<String> {
+        val known = knownProblem(e)
+        if (known != null) return listOf(known)
+        return listOf(e.javaClass.simpleName + ": " + (e.message ?: "unknown error")) + causeLines(e)
+    }
+
+    /** "Caused by: Type: message" for each cause under [e], skipping repeats. */
+    private fun causeLines(e: Throwable): List<String> {
+        val seen = mutableSetOf(e.message)
+        return generateSequence(e.cause) { it.cause }
+            .filter { seen.add(it.message) || it.message == null }
+            .map { "Caused by: " + it.javaClass.simpleName + (it.message?.let { m -> ": $m" } ?: "") }
+            .toList()
+    }
+
     /** Turns JGit exceptions into something a person can act on. */
-    fun friendly(e: Throwable): String {
+    fun friendly(e: Throwable): String =
+        knownProblem(e) ?: explain(e).joinToString(" ")
+
+    /** A plain-words explanation for errors NestSync recognises, or null. */
+    private fun knownProblem(e: Throwable): String? {
         val all = generateSequence(e) { it.cause }.mapNotNull { it.message }.joinToString(" | ")
         val lower = all.lowercase(Locale.ROOT)
         return when {
@@ -799,7 +949,12 @@ object GitEngine {
                 "This repo's own git settings ask for signed commits, which NestSync can't make. " +
                     "In ${Wording.terminal}, inside the repo, run: git config commit.gpgsign false " +
                     "and git config --unset gpg.format"
-            else -> e.javaClass.simpleName + ": " + (e.message ?: "unknown error")
+            "cannot lock" in lower || "lockfailed" in lower ->
+                "Another git step has this repo locked (a .lock file in .git). If nothing else is running, " +
+                    "sync again in 5 minutes and NestSync will clear it. Your files are untouched."
+            "no space left" in lower || "enospc" in lower ->
+                "Your ${Wording.device} is out of storage space. Free some up, then sync again."
+            else -> null
         }
     }
 }
