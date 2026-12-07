@@ -241,6 +241,8 @@ Every push runs [`.github/workflows/build.yml`](.github/workflows/build.yml) on 
 3. **Mac:** builds `NestSync-mac-AppleSilicon.dmg` and `NestSync-mac-Intel.dmg` on GitHub's Mac machines, with the same self-test and launch check.
 4. **Release:** on `main`, once all of them pass, publishes all four files together as one new release.
 
+If a merge to `main` brings no new release (its run shows "Startup failure" in the Actions tab), open **Actions → Build → Run workflow**, keep branch `main` and press **Run workflow**. That run publishes the release too.
+
 Each desktop build includes its own trimmed-down Java, so nobody needs Java installed. Mac signing and notarization are explained in [docs/DESKTOP.md](docs/DESKTOP.md).
 
 **Signing key:** to install updates over each other, every APK must be signed with the same key. The repo includes a public key (`app/nestsync-public.keystore`) so builds just work. Because it's public, anyone could sign an app with it. To use your own private key instead, add these repository secrets (Settings → Secrets and variables → Actions): `NESTSYNC_KEYSTORE_BASE64`, `NESTSYNC_KEYSTORE_PASSWORD`, `NESTSYNC_KEY_ALIAS`, `NESTSYNC_KEY_PASSWORD`. Switching keys means uninstalling the old app once (you'd re-enter your tokens).

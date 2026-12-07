@@ -166,7 +166,9 @@ jobs:
 
   release:
     name: Publish release (main branch only)
-    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    # A push to main publishes. So does "Run workflow" on main in the Actions tab,
+    # for when a push's run fails to start and no release comes out.
+    if: (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && github.ref == 'refs/heads/main'
     needs: [android, linux, macos]
     runs-on: ubuntu-latest
     permissions:
