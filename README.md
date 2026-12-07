@@ -194,6 +194,9 @@ The steps are the same as on the phone, with a couple of differences:
 | **Android blocked access to the folder** | Redo step 2 (All files access). |
 | **Your computer blocked access to the folder** | Make sure your account can read and write that folder. On a Mac, check **System Settings → Privacy & Security → Files and Folders** for NestSync. |
 | **This repo's own git settings ask for signed commits** | In a terminal, inside the repo, run `git config commit.gpgsign false` and `git config --unset gpg.format`. |
+| **git is busy in this repo** | Another git step (Termux, another git app, or a sync that was stopped partway) left a lock file in `.git`. If nothing else is running, sync again in 5 minutes: NestSync then clears the leftover lock by itself. Your files are never touched. |
+| **Couldn't add N file(s)** | NestSync couldn't read the files listed, so nothing was committed or pushed and your files are untouched. Each file shows the reason. Fix that file (or move it out of the repo folder if it isn't meant to be synced), then sync again. |
+| **Sync failed** with "Caused by:" lines | The last "Caused by:" line is the real reason. Send it along if it isn't clear what to do. |
 | **Can't reach the server** | Check your internet connection. |
 | **Mac: "NestSync can't be opened" or "is damaged"** | Use **Way 1** or **Way 2** under [Install on a Mac](#install-on-a-mac). A newly downloaded copy needs it once more. |
 
