@@ -494,6 +494,74 @@ class GitEngineTest {
         }
     }
 
+    @After
+    fun resetBigFileLimit() {
+        GitEngine.bigFileLimit = 100L * 1024 * 1024
+        org.eclipse.jgit.storage.file.WindowCacheConfig().install()
+    }
+
+    @Test
+    fun bigNewFileIsRefusedBeforeCommitting() {
+        val (_, a, _) = setup()
+        GitEngine.bigFileLimit = 1024 * 1024
+        File(a, "game.apk").writeBytes(ByteArray(2 * 1024 * 1024) { it.toByte() })
+        File(a, "fine.tw").writeText("fine\n")
+        val before = Git.open(a).use { it.repository.resolve("HEAD") }
+
+        val r = sync(a)
+        assertFalse(r.ok)
+        assertEquals("File too big to sync", r.title)
+        assertTrue(r.details.toString(), r.details.any { it.startsWith("• game.apk (2 MB)") })
+        assertEquals(before, Git.open(a).use { it.repository.resolve("HEAD") })
+        assertTrue(File(a, "game.apk").exists())
+    }
+
+    @Test
+    fun bigFileInWaitingCommitStopsBeforeThePull() {
+        val (_, a, b) = setup()
+        File(b, "server.tw").writeText("new on server\n")
+        assertTrue(sync(b).ok)
+        GitEngine.bigFileLimit = 1024 * 1024
+        Git.open(a).use { g ->
+            File(a, "build.zip").writeBytes(ByteArray(2 * 1024 * 1024) { (it * 7).toByte() })
+            g.add().addFilepattern(".").call()
+            g.commit().setMessage("from Termux").setAuthor("t", "t@x").setCommitter("t", "t@x").call()
+        }
+        val before = Git.open(a).use { it.repository.resolve("HEAD") }
+
+        val r = sync(a)
+        assertFalse(r.ok)
+        assertEquals("Big file waiting to upload", r.title)
+        assertTrue(r.details.toString(), r.details.any { it.startsWith("• build.zip") })
+        assertTrue(r.details.toString(), r.details.any { "from Termux" in it })
+        Git.open(a).use { g ->
+            assertEquals(before, g.repository.resolve("HEAD"))
+            assertEquals(RepositoryState.SAFE, g.repository.repositoryState)
+        }
+        assertFalse(File(a, "server.tw").exists())
+    }
+
+    @Test
+    fun inMemoryLimitFollowsTheMemory() {
+        GitEngine.useInMemoryObjects(256L * 1024 * 1024)
+        assertEquals(64L * 1024 * 1024, GitEngine.bigFileLimit)
+        GitEngine.useInMemoryObjects(8L * 1024 * 1024 * 1024)
+        assertEquals(100L * 1024 * 1024, GitEngine.bigFileLimit)
+        // Files under the limit still sync, read from memory.
+        val (_, a, b) = setup()
+        GitEngine.useInMemoryObjects(256L * 1024 * 1024)
+        File(a, "medium.bin").writeBytes(ByteArray(3 * 1024 * 1024) { (it * 3).toByte() })
+        assertTrue(sync(a).ok)
+        assertTrue(sync(b).ok)
+        assertEquals(3 * 1024 * 1024L, File(b, "medium.bin").length())
+    }
+
+    @Test
+    fun inflaterClosedIsExplained() {
+        val msg = GitEngine.friendly(NullPointerException("Inflater has been closed"))
+        assertTrue(msg, msg.contains("too big"))
+    }
+
     @Test
     fun unknownErrorsShowTheirCause() {
         val e = org.eclipse.jgit.api.errors.JGitInternalException(

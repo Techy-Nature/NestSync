@@ -10,6 +10,11 @@ import org.eclipse.jgit.lib.Constants
 import org.eclipse.jgit.lib.PersonIdent
 import org.eclipse.jgit.lib.Repository
 import org.eclipse.jgit.lib.RepositoryState
+import org.eclipse.jgit.revwalk.RevWalk
+import org.eclipse.jgit.storage.file.WindowCacheConfig
+import org.eclipse.jgit.treewalk.EmptyTreeIterator
+import org.eclipse.jgit.treewalk.TreeWalk
+import org.eclipse.jgit.treewalk.filter.TreeFilter
 import org.eclipse.jgit.transport.CredentialsProvider
 import org.eclipse.jgit.transport.RefSpec
 import org.eclipse.jgit.transport.RemoteRefUpdate
@@ -110,6 +115,33 @@ object Wording {
  * the desktop app share it, and it can be tested on a normal computer.
  */
 object GitEngine {
+
+    /**
+     * Files this big or bigger aren't synced. GitHub refuses files over 100 MB.
+     * The Android app lowers this with [useInMemoryObjects].
+     */
+    @Volatile
+    var bigFileLimit: Long = 100L * 1024 * 1024
+
+    /**
+     * For Android. JGit reads files over its "stream" size (50 MB by default) through
+     * java.util.zip.InflaterInputStream, and Android's version of that ends JGit's shared
+     * Inflater when the stream closes. The next read then fails with
+     * "NullPointerException: Inflater has been closed" (for example halfway through a pull).
+     * This makes JGit read every file under the limit into memory instead, and sets
+     * [bigFileLimit] to the same size so bigger files are refused before they get that far.
+     * Call once at startup, before any repo is opened.
+     */
+    fun useInMemoryObjects(maxMemory: Long = Runtime.getRuntime().maxMemory()) {
+        val limit = (maxMemory / 4).coerceIn(16L * 1024 * 1024, 100L * 1024 * 1024)
+        val cfg = WindowCacheConfig()
+        cfg.streamFileThreshold = limit.toInt()
+        cfg.install()
+        bigFileLimit = limit
+    }
+
+    /** "64 MB" */
+    private fun mb(bytes: Long): String = "${(bytes + 512 * 1024) / (1024 * 1024)} MB"
 
     /** Title of a sync that stopped on a clash. The apps show the per-file choices when they see it. */
     const val CONFLICT_TITLE = "Conflict, nothing was pulled or pushed"
@@ -353,6 +385,7 @@ object GitEngine {
                     )
                 }
                 if (changed > 0) {
+                    tooBigToAdd(repo, status)?.let { return it.copy(details = notes + it.details) }
                     progress("Committing $changed file(s)…")
                     addEverything(git, status)?.let { return it.copy(details = notes + it.details) }
                     val ident = identFor(repo, fallbackIdentity)
@@ -371,6 +404,10 @@ object GitEngine {
                 progress("Fetching from $host…")
                 git.fetch().setRemote("origin").setCredentialsProvider(cp).call()
 
+                // A big file in a commit that's waiting to upload would break the pull on
+                // Android and be refused by GitHub, so stop before touching anything.
+                tooBigInOutgoing(git, trackingRef)?.let { return it.copy(details = notes + it.details) }
+
                 // 3. Rebase onto the remote branch (git pull --rebase)
                 val remoteId = repo.resolve(trackingRef)
                 val headBefore = repo.resolve(Constants.HEAD)
@@ -385,7 +422,17 @@ object GitEngine {
                     if (incoming > 0) {
                         progress("Pulling $incoming new commit(s)…")
                         val seen = linkedMapOf<String, Clash>()
-                        val result = driveRebase(git, git.rebase().setUpstream(trackingRef).call(), plan, settled, seen)
+                        val result = try {
+                            driveRebase(git, git.rebase().setUpstream(trackingRef).call(), plan, settled, seen)
+                        } catch (e: Exception) {
+                            // Don't leave the pull half-done: put the branch back as it was.
+                            abortRebaseQuietly(git)
+                            settled.undo()
+                            return SyncOutcome(
+                                false, "Pull failed",
+                                notes + explain(e) + "The pull was undone. Your commits are untouched.",
+                            )
+                        }
                         when {
                             rebaseFinished(repo, result) -> notes += "Pulled $incoming commit(s)"
                             result.status == RebaseResult.Status.STOPPED && seen.isNotEmpty() -> {
@@ -450,6 +497,12 @@ object GitEngine {
             }
         } catch (e: Exception) {
             return SyncOutcome(false, "Sync failed", notes + explain(e))
+        } catch (e: OutOfMemoryError) {
+            return SyncOutcome(
+                false, "Sync failed",
+                notes + "A file was too big to fit in memory. Big files (like APKs or zips) shouldn't be in a git repo: " +
+                    "add them to .gitignore.",
+            )
         }
     }
 
@@ -882,6 +935,75 @@ object GitEngine {
         )
     }
 
+    /** Changed or new files at or over [bigFileLimit]; stops before anything is added. */
+    private fun tooBigToAdd(repo: Repository, status: Status): SyncOutcome? {
+        val big = (status.untracked + status.modified + status.added + status.changed).sorted()
+            .map { it to File(repo.workTree, it).length() }
+            .filter { it.second >= bigFileLimit }
+        if (big.isEmpty()) return null
+        return SyncOutcome(
+            false, "File too big to sync",
+            listOf("These files are ${mb(bigFileLimit)} or bigger, so nothing was committed or pushed. Your files are untouched:") +
+                big.map { (path, size) -> "• $path (${mb(size)})" } +
+                listOf(
+                    "GitHub refuses files over 100 MB, and NestSync on your ${Wording.device} can't move files this big.",
+                    "If they're builds (APKs, zips) that don't belong in the repo, move them out of the repo folder or add them " +
+                        "to the repo's .gitignore file, then sync again.",
+                ),
+        )
+    }
+
+    /**
+     * Files at or over [bigFileLimit] added by commits on this branch that the server
+     * doesn't have yet (as of the last fetch). Stops before the pull starts.
+     */
+    private fun tooBigInOutgoing(git: Git, trackingRef: String): SyncOutcome? {
+        val repo = git.repository
+        val head = repo.resolve(Constants.HEAD) ?: return null
+        val remote = repo.resolve(trackingRef)
+        val big = linkedMapOf<String, Long>()
+        val commits = mutableListOf<String>()
+        repo.newObjectReader().use { reader ->
+            RevWalk(reader).use { walk ->
+                walk.markStart(walk.parseCommit(head))
+                if (remote != null) walk.markUninteresting(walk.parseCommit(remote))
+                var count = 0
+                for (commit in walk) {
+                    if (count++ > 200) break
+                    TreeWalk(reader).use { tw ->
+                        tw.isRecursive = true
+                        if (commit.parentCount > 0) tw.addTree(walk.parseCommit(commit.getParent(0)).tree)
+                        else tw.addTree(EmptyTreeIterator())
+                        tw.addTree(commit.tree)
+                        tw.filter = TreeFilter.ANY_DIFF
+                        var found = false
+                        while (tw.next()) {
+                            if (tw.getFileMode(1).objectType != Constants.OBJ_BLOB) continue
+                            val size = reader.getObjectSize(tw.getObjectId(1), Constants.OBJ_BLOB)
+                            if (size >= bigFileLimit) {
+                                big[tw.pathString] = size
+                                found = true
+                            }
+                        }
+                        if (found) commits += commit.abbreviate(7).name() + " " + commit.shortMessage
+                    }
+                }
+            }
+        }
+        if (big.isEmpty()) return null
+        return SyncOutcome(
+            false, "Big file waiting to upload",
+            listOf("A commit waiting to upload has files that are ${mb(bigFileLimit)} or bigger:") +
+                big.map { (path, size) -> "• $path (${mb(size)})" } +
+                listOf(
+                    "In commit: " + commits.joinToString("; "),
+                    "Nothing was pulled or pushed, and your files are untouched.",
+                    "GitHub refuses files over 100 MB, and NestSync on your ${Wording.device} can't move files this big. " +
+                        "Take them out of that commit in ${Wording.terminal}: see \"Big file waiting to upload\" in NestSync's README.",
+                ),
+        )
+    }
+
     /** The deepest exception in [e]'s cause chain, as "Type: message". */
     fun rootCause(e: Throwable): String {
         val root = generateSequence(e) { it.cause }.last()
@@ -909,7 +1031,9 @@ object GitEngine {
     fun explain(e: Throwable): List<String> {
         val known = knownProblem(e)
         if (known != null) return listOf(known)
-        return listOf(e.javaClass.simpleName + ": " + (e.message ?: "unknown error")) + causeLines(e)
+        val root = generateSequence(e) { it.cause }.last()
+        val frames = root.stackTrace.take(4).map { "  at ${it.className.substringAfterLast('.')}.${it.methodName}(${it.fileName}:${it.lineNumber})" }
+        return listOf(e.javaClass.simpleName + ": " + (e.message ?: "unknown error")) + causeLines(e) + frames
     }
 
     /** "Caused by: Type: message" for each cause under [e], skipping repeats. */
@@ -954,6 +1078,9 @@ object GitEngine {
                     "sync again in 5 minutes and NestSync will clear it. Your files are untouched."
             "no space left" in lower || "enospc" in lower ->
                 "Your ${Wording.device} is out of storage space. Free some up, then sync again."
+            "inflater has been closed" in lower ->
+                "git stopped on a file too big for your ${Wording.device} (Inflater has been closed). " +
+                    "Close NestSync fully, open it again and sync: it then names the big file so you can take it out."
             else -> null
         }
     }
